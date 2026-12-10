@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e0e12">
+<title>Подсветка</title>
+<style>
+  :root { --bg:#0e0e12; --card:#18181f; --line:#2a2a34; --text:#ececf1; --dim:#8b8b99; --acc:#7c6cff; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.4 system-ui, sans-serif;
+         padding:16px 16px calc(24px + env(safe-area-inset-bottom)); max-width:520px; margin-inline:auto; }
+  h1 { font-size:20px; margin:4px 0 14px; display:flex; align-items:center; gap:10px; }
+  #dot { width:12px; height:12px; border-radius:50%; background:#555; transition:background .3s; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  button { font:inherit; color:var(--text); background:#24242e; border:1px solid var(--line); border-radius:12px;
+           padding:12px 14px; cursor:pointer; user-select:none; }
+  button:active { transform:scale(.97); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; flex:1; }
+  button.on { outline:2px solid var(--acc); }
+  label { color:var(--dim); font-size:13px; display:block; margin:10px 0 4px; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  input[type=color] { width:56px; height:44px; border:none; background:none; padding:0; }
+  .grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; }
+  .swatches { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  .sw { width:38px; height:38px; border-radius:50%; border:2px solid #fff3; padding:0; }
+  #preview { height:10px; border-radius:6px; margin-top:12px; background:#000; transition:background .05s; }
+  #status { color:var(--dim); font-size:13px; margin-top:8px; min-height:1.4em; }
+  .pal { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
+  .pal .sw { position:relative; }
+</style>
+</head>
+<body>
+<h1><span id="dot"></span> Подсветка</h1>
+
+<div class="card">
+  <div class="row">
+    <button class="primary" id="connect">Подключить ленту</button>
+    <button id="power">⏻</button>
+  </div>
+  <div id="status">Закрой приложение Lotus Lantern, иначе лента будет занята.</div>
+  <div id="preview"></div>
+</div>
+
+<div class="card">
+  <label>Цвет</label>
+  <div class="row">
+    <input type="color" id="color" value="#ff7a30">
+    <div class="swatches" id="quick"></div>
+  </div>
+  <label>Яркость: <span id="briV"></span></label>
+  <input type="range" id="bri" min="1" max="100" value="80">
+</div>
+
+<div class="card">
+  <label style="margin-top:0">Режимы</label>
+  <div class="grid" id="modes"></div>
+  <label>Скорость: <span id="spdV"></span></label>
+  <input type="range" id="spd" min="1" max="100" value="40">
+</div>
+
+<div class="card">
+  <label style="margin-top:0">Своя палитра (режим «Моя палитра»)</label>
+  <div class="pal" id="pal"></div>
+  <div class="row">
+    <input type="color" id="palPick" value="#00c8ff">
+    <button id="palAdd">+ Добавить цвет</button>
+    <button id="palClr">Очистить</button>
+  </div>
+</div>
+
+<div class="card">
+  <label style="margin-top:0">Таймер плавного угасания</label>
+  <div class="row">
+    <button data-sleep="10">10 мин</button>
+    <button data-sleep="30">30 мин</button>
+    <button data-sleep="60">1 ч</button>
+    <button data-sleep="0">Выкл</button>
+  </div>
+  <div id="sleepInfo" style="color:var(--dim);font-size:13px;margin-top:6px"></div>
+</div>
+
+<script>
+// ELK-BLEDOM / Lotus Lantern controller: 9-byte frames 7E .. EF written to 0xFFF3.
+const SERVICES = [0xfff0, 0xffe0];
+const CHARS = [0xfff3, 0xffe1];
+const cmd = {
+  on:  () => [0x7e,0x00,0x04,0xf0,0x00,0x01,0xff,0x00,0xef],
+  off: () => [0x7e,0x00,0x04,0x00,0x00,0x00,0xff,0x00,0xef],
+  rgb: (r,g,b) => [0x7e,0x00,0x05,0x03,r,g,b,0x00,0xef],
+  bri: (v) => [0x7e,0x00,0x01,v,0x00,0x00,0x00,0x00,0xef],
+};
+
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem('led.'+k)) ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem('led.'+k, JSON.stringify(v)); },
+};
+
+let device = null, ch = null, busy = false, pending = null, isOn = true;
+let mode = 'static', t0 = performance.now(), sleepEnd = 0, sleepTotal = 0;
+let palette = store.get('palette', ['#ff2a6d', '#7c3aed', '#00c8ff']);
+
+function status(s) { $('status').textContent = s; }
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    status('Этот браузер не умеет Bluetooth. Открой страницу в Chrome на Android.');
+    return;
+  }
+  try {
+    status('Выбери ленту в списке (обычно ELK-BLEDOM)…');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'ELK' }, { namePrefix: 'MELK' }, { namePrefix: 'LEDBLE' }, { services: [0xfff0] }],
+      optionalServices: SERVICES,
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnect);
+    await openGatt();
+  } catch (e) {
+    status(e.name === 'NotFoundError' ? 'Ничего не выбрано.' : 'Ошибка: ' + e.message);
+  }
+}
+
+async function openGatt() {
+  status('Подключаюсь к ' + (device.name || 'ленте') + '…');
+  const server = await device.gatt.connect();
+  ch = null;
+  for (const s of SERVICES) {
+    try {
+      const svc = await server.getPrimaryService(s);
+      for (const c of CHARS) {
+        try { ch = await svc.getCharacteristic(c); break; } catch {}
+      }
+      if (ch) break;
+    } catch {}
+  }
+  if (!ch) { status('Подключился, но не нашёл канал управления. Пришли название ленты из списка.'); return; }
+  $('dot').style.background = '#3ddc84';
+  $('connect').textContent = device.name || 'Подключено';
+  status('Готово.');
+  await write(cmd.on()); isOn = true;
+  await write(cmd.bri(100));
+  lastSent = '';
+}
+
+async function onDisconnect() {
+  ch = null;
+  $('dot').style.background = '#e5484d';
+  status('Связь потеряна, переподключаюсь…');
+  for (let i = 0; i < 5 && device; i++) {
+    try { await openGatt(); return; } catch { await new Promise(r => setTimeout(r, 1500)); }
+  }
+  $('connect').textContent = 'Подключить ленту';
+  status('Не удалось переподключиться. Нажми «Подключить ленту».');
+}
+
+async function write(bytes) {
+  if (!ch) return;
+  const data = new Uint8Array(bytes);
+  if (ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(data);
+  else await ch.writeValue(data);
+}
+
+// Send only the latest color; drop frames while a write is in flight so the queue never grows.
+let lastSent = '';
+function sendColor(r, g, b) {
+  const key = r + ',' + g + ',' + b;
+  if (key === lastSent) return;
+  pending = [r, g, b];
+  if (busy || !ch) return;
+  busy = true;
+  const [pr, pg, pb] = pending; pending = null;
+  lastSent = pr + ',' + pg + ',' + pb;
+  write(cmd.rgb(pr, pg, pb)).catch(() => {}).finally(() => {
+    busy = false;
+    if (pending) { const p = pending; sendColor(...p); }
+  });
+}
+
+// ---- color helpers ----
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const smooth = t => t * t * (3 - 2 * t);
+function hsv(h, s, v) {
+  const f = (n, k = (n + h * 6) % 6) => v - v * s * Math.max(Math.min(k, 4 - k, 1), 0);
+  return [f(5) * 255, f(3) * 255, f(1) * 255];
+}
+function cyclePalette(cols, pos) {
+  const n = cols.length;
+  if (n === 1) return cols[0];
+  const i = Math.floor(pos) % n, t = smooth(pos - Math.floor(pos));
+  return mix(cols[i], cols[(i + 1) % n], t);
+}
+let flick = 1, flickTarget = 1;
+
+// ---- modes: (time in s, speed 0..1, base rgb) -> rgb ----
+const MODES = {
+  static:  { name: 'Свой цвет',     fn: (t, s, c) => c },
+  breathe: { name: 'Дыхание',       fn: (t, s, c) => { const k = 0.12 + 0.88 * (0.5 - 0.5 * Math.cos(t * (0.4 + s * 2.5))); return c.map(v => v * k); } },
+  rainbow: { name: 'Радуга',        fn: (t, s) => hsv((t * (0.01 + s * 0.15)) % 1, 1, 1) },
+  candle:  { name: 'Свеча',         fn: (t, s) => {
+              if (Math.random() < 0.08 + s * 0.3) flickTarget = 0.55 + Math.random() * 0.45;
+              flick += (flickTarget - flick) * 0.25;
+              return [255 * flick, 120 * flick * flick, 12 * flick]; } },
+  ocean:   { name: 'Океан',         fn: (t, s) => cyclePalette([[0,40,120],[0,150,200],[0,90,160],[20,200,180]].map(x=>x), t * (0.05 + s * 0.6)) },
+  sunset:  { name: 'Закат',         fn: (t, s) => cyclePalette([[255,90,20],[255,40,60],[160,20,120],[255,140,30]], t * (0.03 + s * 0.4)) },
+  aurora:  { name: 'Северное сияние', fn: (t, s) => cyclePalette([[0,255,120],[0,120,255],[140,0,255],[0,200,160]], t * (0.04 + s * 0.5)) },
+  palette: { name: 'Моя палитра',   fn: (t, s) => cyclePalette(palette.map(hex2rgb), t * (0.05 + s * 1.2)) },
+  pulse:   { name: 'Пульс',         fn: (t, s, c) => { const p = (t * (0.5 + s * 2)) % 1; const k = Math.max(Math.exp(-p * 9), 0.6 * Math.exp(-Math.max(0, p - 0.18) * 9) * (p > 0.18 ? 1 : 0)); return c.map(v => v * (0.05 + 0.95 * k)); } },
+  strobe:  { name: 'Стробоскоп',    fn: (t, s, c) => ((t * (2 + s * 14)) % 1 < 0.5 ? c : [0, 0, 0]) },
+};
+
+function renderModes() {
+  const box = $('modes'); box.innerHTML = '';
+  for (const [id, m] of Object.entries(MODES)) {
+    const b = document.createElement('button');
+    b.textContent = m.name;
+    b.className = id === mode ? 'on' : '';
+    b.onclick = () => { mode = id; t0 = performance.now(); store.set('mode', mode); renderModes(); };
+    box.appendChild(b);
+  }
+}
+
+function renderPalette() {
+  const box = $('pal'); box.innerHTML = '';
+  palette.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.className = 'sw'; b.style.background = c; b.title = 'Нажми, чтобы удалить';
+    b.onclick = () => { palette.splice(i, 1); store.set('palette', palette); renderPalette(); };
+    box.appendChild(b);
+  });
+}
+
+// ---- main loop ~30 fps ----
+function tick() {
+  const now = performance.now();
+  const t = (now - t0) / 1000;
+  const speed = $('spd').value / 100;
+  let bri = $('bri').value / 100;
+  if (sleepEnd) {
+    const left = sleepEnd - Date.now();
+    if (left <= 0) { sleepEnd = 0; $('bri').value = 80; setPower(false); $('sleepInfo').textContent = ''; }
+    else {
+      bri *= left / sleepTotal;
+      $('sleepInfo').textContent = 'Погаснет через ' + Math.ceil(left / 60000) + ' мин';
+    }
+  }
+  let c = MODES[mode].fn(t, speed, hex2rgb($('color').value));
+  // gamma so that low brightness still looks smooth
+  c = c.map(v => Math.round(255 * Math.pow(Math.max(0, Math.min(255, v)) / 255 * bri, 1.8)));
+  $('preview').style.background = isOn ? `rgb(${c.map(v => Math.round(255 * Math.pow(v / 255, 1 / 1.8))).join(',')})` : '#000';
+  if (isOn) sendColor(...c);
+  setTimeout(tick, 33);
+}
+
+async function setPower(on) {
+  isOn = on; lastSent = '';
+  await write(on ? cmd.on() : cmd.off()).catch(() => {});
+  $('power').classList.toggle('on', on);
+}
+
+// ---- wiring ----
+$('connect').onclick = () => (ch ? null : connect());
+$('power').onclick = () => setPower(!isOn);
+$('bri').oninput = () => { $('briV').textContent = $('bri').value + '%'; store.set('bri', $('bri').value); };
+$('spd').oninput = () => { $('spdV').textContent = $('spd').value + '%'; store.set('spd', $('spd').value); };
+$('color').oninput = () => { store.set('color', $('color').value); if (mode !== 'breathe' && mode !== 'pulse' && mode !== 'strobe') { mode = 'static'; renderModes(); } };
+$('palAdd').onclick = () => { palette.push($('palPick').value); store.set('palette', palette); renderPalette(); };
+$('palClr').onclick = () => { palette = []; store.set('palette', palette); renderPalette(); };
+document.querySelectorAll('[data-sleep]').forEach(b => b.onclick = () => {
+  const m = +b.dataset.sleep;
+  sleepTotal = m * 60000; sleepEnd = m ? Date.now() + sleepTotal : 0;
+  $('sleepInfo').textContent = m ? 'Погаснет через ' + m + ' мин' : '';
+});
+
+const QUICK = ['#ff0000', '#ff7a30', '#ffd000', '#00ff60', '#00c8ff', '#2040ff', '#a020ff', '#ff2aa0', '#ffffff'];
+QUICK.forEach(c => {
+  const b = document.createElement('button');
+  b.className = 'sw'; b.style.background = c;
+  b.onclick = () => { $('color').value = c; $('color').oninput(); };
+  $('quick').appendChild(b);
+});
+
+$('color').value = store.get('color', '#ff7a30');
+$('bri').value = store.get('bri', 80);
+$('spd').value = store.get('spd', 40);
+mode = store.get('mode', 'static'); if (!MODES[mode]) mode = 'static';
+$('bri').oninput(); $('spd').oninput();
+$('power').classList.add('on');
+renderModes(); renderPalette(); tick();
+</script>
+</body>
+</html>
