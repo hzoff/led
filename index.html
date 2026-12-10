@@ -197,6 +197,11 @@ let flick = 1, flickTarget = 1;
 // ---- modes: (time in s, speed 0..1, base rgb) -> rgb ----
 const MODES = {
   static:  { name: 'Свой цвет',     fn: (t, s, c) => c },
+  // Timing taken from the reference fan video: ~1.1 s cycle, 20% hold on each color, 30% crossfade.
+  neon:    { name: 'Неон',          fn: (t, s) => {
+              const p = (t / (0.3 + (1 - s) * 1.33)) % 1;
+              const k = p < 0.2 ? 0 : p < 0.5 ? smooth((p - 0.2) / 0.3) : p < 0.7 ? 1 : 1 - smooth((p - 0.7) / 0.3);
+              return mix([160, 0, 255], [0, 255, 70], k); } },
   breathe: { name: 'Дыхание',       fn: (t, s, c) => { const k = 0.12 + 0.88 * (0.5 - 0.5 * Math.cos(t * (0.4 + s * 2.5))); return c.map(v => v * k); } },
   rainbow: { name: 'Радуга',        fn: (t, s) => hsv((t * (0.01 + s * 0.15)) % 1, 1, 1) },
   candle:  { name: 'Свеча',         fn: (t, s) => {
